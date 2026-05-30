@@ -499,6 +499,17 @@ TJSRuntime *TJS_NewRuntimeInternal(bool is_worker, TJSRunOptions *options) {
     return qrt;
 }
 
+static void tjs__loop_close_walk_cb(uv_handle_t *handle, void *arg) {
+    (void) arg;
+    /* Force-close any handle a subsystem left behind (e.g. an in-flight
+     * fetch's timer/async handles when the program exits due to an uncaught
+     * exception). Skip handles that are already in the closing state to
+     * avoid libuv's double-close assertion. */
+    if (!uv_is_closing(handle)) {
+        uv_close(handle, NULL);
+    }
+}
+
 void TJS_FreeRuntime(TJSRuntime *qrt) {
     qrt->freeing = true;
 
@@ -566,7 +577,12 @@ void TJS_FreeRuntime(TJSRuntime *qrt) {
         qrt->wasm_ctx.initialized = false;
     }
 
-    /* Cleanup loop. All handles should be closed. */
+    /* Cleanup loop. By now every subsystem should have closed its handles,
+     * but if the program terminated abruptly (e.g. an uncaught exception
+     * while a fetch was still in-flight) some may remain. Force-close any
+     * stragglers so the loop can be closed cleanly. */
+    uv_walk(&qrt->loop, tjs__loop_close_walk_cb, NULL);
+
     int closed = 0;
     for (int i = 0; i < 5; i++) {
         if (uv_loop_close(&qrt->loop) == 0) {
